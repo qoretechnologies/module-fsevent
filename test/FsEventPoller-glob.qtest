@@ -1,0 +1,450 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+/*  FsEventPoller-glob.qtest Copyright (C) 2026 Qore Technologies, s.r.o.
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+*/
+
+%modern
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+
+%requires QUnit
+%requires Util >= 3.2
+%requires FsUtil
+%requires FsEventPoller
+
+%exec-class FsEventPollerGlobTest
+
+class RecordingPoller inherits AbstractFsEventPoller {
+    public {
+        Mutex mtx();
+        list<hash<FsEventInfo>> events = ();
+    }
+
+    constructor(string path, hash<AbstractFsEventPollerOptionInfo> opts)
+            : AbstractFsEventPoller(path, opts) {
+    }
+
+    fileEvent(hash<FsEventInfo> ev) {
+        AutoLock al(mtx);
+        events += ev;
+    }
+
+    list<string> names() {
+        AutoLock al(mtx);
+        return sort(map $1.name, events);
+    }
+
+    list<hash<FsEventInfo>> getEvents() {
+        AutoLock al(mtx);
+        return events;
+    }
+
+    bool checkGlob(string path, string pattern) {
+        return matchGlobPattern(path, pattern);
+    }
+}
+
+class RecordingDelayedPoller inherits AbstractDelayedFsEventPoller {
+    public {
+        Mutex mtx();
+        list<hash<FsEventInfo>> events = ();
+    }
+
+    constructor(string path, hash<FsDelayedEventPollerOptionInfo> opts)
+            : AbstractDelayedFsEventPoller(path, opts) {
+    }
+
+    fileEvent(hash<FsEventInfo> ev) {
+        AutoLock al(mtx);
+        events += ev;
+    }
+
+    list<string> names() {
+        AutoLock al(mtx);
+        return sort(map $1.name, events);
+    }
+
+    hash<string, hash<FsEventInfo>> getCache() {
+        AutoLock al(m_mutex);
+        return m_cache;
+    }
+}
+
+public class FsEventPollerGlobTest inherits QUnit::Test {
+    private {
+        TmpDir tmpDir;
+    }
+
+    constructor() : Test("FsEventPollerGlobTest", "1.0") {
+        addTestCase("mask whole-filename, suffix, punctuation, brackets via initialRun", \testMaskInitialRun());
+        addTestCase("include_paths, exclude_paths, and path normalization", \testIncludeExcludePaths());
+        addTestCase("explicit regex_mask and reopts compatibility", \testExplicitRegexMask());
+        addTestCase("AbstractDelayedFsEventPoller glob masks and normalized cache keys", \testDelayedPoller());
+        addTestCase("live recursive efsw events with mask, include_paths, exclude_paths", \testLiveRecursiveEvents());
+
+        set_return_value(main());
+    }
+
+    globalSetUp() {
+        tmpDir = new TmpDir("fsevent-glob-");
+    }
+
+    globalTearDown() {
+        delete tmpDir;
+    }
+
+    private createEmptyFile(string path) {
+        File f();
+        f.open2(path, O_CREAT | O_TRUNC | O_WRONLY);
+        f.close();
+    }
+
+    testMaskInitialRun() {
+        string dir = tmpDir.path + "/initial_mask";
+        mkdir(dir);
+
+        list<string> fixture = (
+            "x.csv",
+            "prefix_x.csv",
+            "x.csv.done",
+            "x.csv.part",
+            "xcsv",
+            "UP.CSV",
+            "a+b.csv",
+            "aab.csv",
+            "a(1).csv",
+            "a1.csv",
+            "a2.csv",
+            "a^.csv",
+            "a|b.csv",
+            "a.csv.done",
+            "a$b.csv",
+            "a{2}.csv",
+            "aa.csv",
+            "7digit.csv",
+            "open[.csv",
+        );
+%ifndef Windows
+        fixture += (
+            "a\\b.csv",
+            "x.csv\n",
+            "a\nb.csv",
+        );
+%endif
+        foreach string name in (fixture) {
+            createEmptyFile(dir + DirSep + name);
+        }
+
+        # Assert fixture preconditions
+        Dir d();
+        assertTrue(d.chdir(dir), "precondition: chdir fixture dir");
+        list<string> on_disk = sort(d.listFiles());
+        assertEq(sort(fixture), on_disk, "precondition: all fixture files exist on disk");
+
+        list<string> expected_star_csv = (
+            "7digit.csv", "a$b.csv", "a(1).csv", "a+b.csv", "a1.csv", "a2.csv",
+            "a^.csv", "aa.csv", "aab.csv", "a{2}.csv", "a|b.csv", "open[.csv", "prefix_x.csv", "x.csv",
+        );
+%ifndef Windows
+        expected_star_csv += ("a\\b.csv", "a\nb.csv");
+%endif
+
+        list<list<auto>> cases = (
+            # Empty mask matches nothing
+            ("", ()),
+
+            # Prefix and suffix anchoring
+            ("x.csv", ("x.csv",)),
+            ("*.csv", sort(expected_star_csv)),
+
+            # Literal regex punctuation
+            ("a+b.csv", ("a+b.csv",)),
+            ("a(1).csv", ("a(1).csv",)),
+            ("a|b.csv", ("a|b.csv",)),
+            ("a$b.csv", ("a$b.csv",)),
+            ("a{2}.csv", ("a{2}.csv",)),
+
+            # Wildcards and bracket classes (matching Util::filename_glob_to_regex / #9343)
+            ("a?.csv", ("a1.csv", "a2.csv", "a^.csv", "aa.csv")),
+            ("a[12].csv", ("a1.csv", "a2.csv")),
+            ("a[!2].csv", ("a1.csv", "a^.csv", "aa.csv")),
+            ("a[^2].csv", ("a2.csv", "a^.csv")),
+            ("[[:digit:]]*.csv", ("7digit.csv",)),
+            ("open[.csv", ("open[.csv",)),
+            ("[z-a].csv", ()),
+        );
+%ifndef Windows
+        cases += (("a\\b.csv", ("a\\b.csv",)),);
+%endif
+
+        foreach list<auto> row in (cases) {
+            string mask = row[0];
+            list<string> expected = row[1];
+
+            # Verify parity with Util::filename_glob_to_regex()
+            string rx = Util::filename_glob_to_regex(mask);
+            list<string> util_expected = sort(select on_disk, $1.regex(rx));
+            assertEq(expected, util_expected, sprintf("Util::filename_glob_to_regex(%y) fixture parity", mask));
+
+            RecordingPoller p(dir, <AbstractFsEventPollerOptionInfo>{
+                "actions": (FsEvents::ADD,),
+                "mask": mask,
+                "disable_initial_run": False,
+            });
+            on_exit delete p;
+            assertEq(expected, p.names(), sprintf("mask %y", mask));
+        }
+    }
+
+    testIncludeExcludePaths() {
+        string dir = tmpDir.path + "/path_filters";
+        mkdir(dir);
+
+        # Direct matchGlobPattern and joinPath edge cases
+        {
+            RecordingPoller probe(dir, <AbstractFsEventPollerOptionInfo>{
+                "actions": (FsEvents::ADD,),
+                "disable_initial_run": True,
+            });
+            on_exit delete probe;
+
+            # createExtendedEvent().fullpath exercises joinPath() edge cases (including multi-byte UTF-8 paths)
+            foreach list<string> jcase in ((
+                ("", "x.csv", "x.csv"),
+                ("/", "x.csv", "/x.csv"),
+                ("///", "x.csv", "/x.csv"),
+                ("/a/b", "x.csv", "/a/b" + DirSep + "x.csv"),
+                ("/a/b/", "x.csv", "/a/b" + DirSep + "x.csv"),
+                ("/a/b///", "x.csv", "/a/b" + DirSep + "x.csv"),
+                ("/var/tmp/café/", "x.csv", "/var/tmp/café" + DirSep + "x.csv"),
+                ("/var/tmp/файл///", "x.csv", "/var/tmp/файл" + DirSep + "x.csv"),
+                (dir + DirSep, "x.csv", dir + DirSep + "x.csv"),
+            )) {
+                hash<FsEventInfoEx> ex = probe.createExtendedEvent(<FsEventInfo>{
+                    "id": 1,
+                    "dir": jcase[0],
+                    "name": jcase[1],
+                    "action": FsEvents::ADD,
+                });
+                assertEq(jcase[2], ex.fullpath, sprintf("createExtendedEvent fullpath(%y, %y)", jcase[0], jcase[1]));
+            }
+
+            list<list<auto>> cases = (
+                ("", "", True),
+                ("", "/a/b/x.csv", False),
+                ("*.csv", "/a/b/x.csv", True),
+                ("*.csv", "/a/b/x.csv.done", False),
+                ("*.csv", "/a/b/x.csv\n", False),
+                ("*/sub/*.csv", "/root/sub/x.csv", True),
+                ("*/sub/*.csv", "/root/sub/deep/x.csv", True),
+                ("*/sub/*.csv", "/root/sub/x.csv.done", False),
+                ("*/sub/*.csv", "/root/other/x.csv", False),
+                ("*/sub/a+b(1).csv", "/root/sub/a+b(1).csv", True),
+                ("*/sub/a+b(1).csv", "/root/sub/aab1.csv", False),
+                ("*/sub/a\\b.csv", "/root/sub/a\\b.csv", True),
+                ("*/sub/a|b.csv", "/root/sub/a|b.csv", True),
+                ("*/sub/a|b.csv", "/root/sub/a.csv.done", False),
+                ("*/sub/a[!2].csv", "/root/sub/a1.csv", True),
+                ("*/sub/a[!2].csv", "/root/sub/a2.csv", False),
+                ("*/sub/a[^2].csv", "/root/sub/a^.csv", True),
+                ("*/sub/a[^2].csv", "/root/sub/a1.csv", False),
+                ("*/sub/[[:digit:]]*.csv", "/root/sub/7report.csv", True),
+                ("*/sub/[[:digit:]]*.csv", "/root/sub/x7report.csv", False),
+                ("*/sub/open[.csv", "/root/sub/open[.csv", True),
+                ("*/sub/[z-a].csv", "/root/sub/a.csv", False),
+            );
+            foreach list<auto> row in (cases) {
+                assertEq(row[2], probe.checkGlob(row[1], row[0]),
+                    sprintf("matchGlobPattern(%y, %y)", row[1], row[0]));
+            }
+        }
+
+        # Synthetic events with non-trailing, single-trailing, and multi-trailing slash event.dir
+        list<hash<FsEventInfo>> synth = (
+            <FsEventInfo>{"id": 1, "dir": dir + "/sub", "name": "x.csv", "action": FsEvents::ADD},
+            <FsEventInfo>{"id": 1, "dir": dir + "/sub/", "name": "x.csv.done", "action": FsEvents::ADD},
+            <FsEventInfo>{"id": 1, "dir": dir + "/sub/", "name": "x.csv\n", "action": FsEvents::ADD},
+            <FsEventInfo>{"id": 1, "dir": dir + "/sub//", "name": "a+b(1).csv", "action": FsEvents::ADD},
+            <FsEventInfo>{"id": 1, "dir": dir + "/sub/", "name": "aab1.csv", "action": FsEvents::ADD},
+            <FsEventInfo>{"id": 1, "dir": dir + "/sub/", "name": "a|b.csv", "action": FsEvents::ADD},
+            <FsEventInfo>{"id": 1, "dir": dir + "/sub/", "name": "a1.csv", "action": FsEvents::ADD},
+            <FsEventInfo>{"id": 1, "dir": dir + "/sub/", "name": "a2.csv", "action": FsEvents::ADD},
+            <FsEventInfo>{"id": 1, "dir": dir + "/sub/", "name": "open[.csv", "action": FsEvents::ADD},
+            <FsEventInfo>{"id": 1, "dir": dir + "/sub/", "name": "keep.tmp.csv", "action": FsEvents::ADD},
+            <FsEventInfo>{"id": 1, "dir": dir + "/sub/", "name": "drop.tmp", "action": FsEvents::ADD},
+            <FsEventInfo>{"id": 1, "dir": dir + "/other/", "name": "x.csv", "action": FsEvents::ADD},
+        );
+
+        # include_paths with trailing-slash dir + literal punctuation + suffix anchoring
+        {
+            RecordingPoller p(dir, <AbstractFsEventPollerOptionInfo>{
+                "actions": (FsEvents::ADD,),
+                "include_paths": ("*/sub/a+b(1).csv", "*/sub/a|b.csv", "*/sub/open[.csv", "*/sub/a[!2].csv"),
+                "disable_initial_run": True,
+            });
+            on_exit delete p;
+            foreach hash<FsEventInfo> ev in (synth) {
+                p.event(ev);
+            }
+            assertEq(("a+b(1).csv", "a1.csv", "a|b.csv", "open[.csv"), p.names(),
+                "include_paths literal punctuation, pipe, bracket, unmatched [, normalized trailing slashes");
+        }
+
+        # include_paths + exclude_paths combined
+        {
+            RecordingPoller p(dir, <AbstractFsEventPollerOptionInfo>{
+                "actions": (FsEvents::ADD,),
+                "include_paths": ("*/sub/*.csv", "*/sub/*.tmp"),
+                "exclude_paths": ("*/sub/*.tmp", "*/sub/a+b(1).csv"),
+                "disable_initial_run": True,
+            });
+            on_exit delete p;
+            foreach hash<FsEventInfo> ev in (synth) {
+                p.event(ev);
+            }
+            list<string> got = p.names();
+            assertTrue(inlist("x.csv", got), "sub/x.csv included");
+            assertTrue(inlist("keep.tmp.csv", got), "keep.tmp.csv not excluded by *.tmp");
+            assertFalse(inlist("drop.tmp", got), "drop.tmp excluded by *.tmp");
+            assertFalse(inlist("a+b(1).csv", got), "a+b(1).csv excluded by literal exclude_paths");
+            assertFalse(inlist("x.csv.done", got), "x.csv.done excluded by suffix anchoring");
+            assertFalse(inlist("x.csv\n", got), "x.csv\\n excluded by \\z anchoring");
+            assertTrue(inlist("aab1.csv", got), "aab1.csv not excluded by a+b(1).csv");
+            assertEq(0, (select p.getEvents(), $1.dir =~ /\/other\/?$/).size(), "other/x.csv excluded");
+        }
+    }
+
+    testExplicitRegexMask() {
+        string dir = tmpDir.path + "/regex_mask";
+        mkdir(dir);
+        foreach string name in (("x.csv", "x.csv.done", "Y.CSV", "a1.csv", "a2.csv", "a3.csv")) {
+            createEmptyFile(dir + DirSep + name);
+        }
+
+        # Anchored explicit regex
+        {
+            RecordingPoller p(dir, <AbstractFsEventPollerOptionInfo>{
+                "actions": (FsEvents::ADD,),
+                "regex_mask": "^a[12]\\.csv$",
+                "disable_initial_run": False,
+            });
+            on_exit delete p;
+            assertEq(("a1.csv", "a2.csv"), p.names(), "explicit anchored regex_mask");
+        }
+
+        # Unanchored explicit regex keeps its unanchored semantics
+        {
+            RecordingPoller p(dir, <AbstractFsEventPollerOptionInfo>{
+                "actions": (FsEvents::ADD,),
+                "regex_mask": "\\.csv",
+                "disable_initial_run": False,
+            });
+            on_exit delete p;
+            assertEq(("a1.csv", "a2.csv", "a3.csv", "x.csv", "x.csv.done"), p.names(),
+                "explicit unanchored regex_mask still matches x.csv.done");
+        }
+
+        # Explicit regex_mask with reopts (RE_Caseless) via initialRun (distinct stems for case-insensitive FS)
+        {
+            RecordingPoller p(dir, <AbstractFsEventPollerOptionInfo>{
+                "actions": (FsEvents::ADD,),
+                "regex_mask": "^[xy]\\.csv$",
+                "reopts": RE_Caseless,
+                "disable_initial_run": False,
+            });
+            on_exit delete p;
+            assertEq(("Y.CSV", "x.csv"), p.names(), "explicit regex_mask honors reopts RE_Caseless in initialRun");
+        }
+    }
+
+    testDelayedPoller() {
+        string dir = tmpDir.path + "/delayed_glob";
+        mkdir(dir);
+        createEmptyFile(dir + DirSep + "a+b.csv");
+        createEmptyFile(dir + DirSep + "aab.csv");
+        createEmptyFile(dir + DirSep + "x.csv.done");
+
+        RecordingDelayedPoller p(dir, <FsDelayedEventPollerOptionInfo>{
+            "actions": (FsEvents::ADD,),
+            "mask": "a+b.csv",
+            "minage": 60,
+            "disable_initial_run": False,
+        });
+        on_exit delete p;
+
+        # initialRun cached a+b.csv under normalized key dir + DirSep + "a+b.csv"
+        string expected_key = dir + DirSep + "a+b.csv";
+        hash<string, hash<FsEventInfo>> cache1 = p.getCache();
+        assertEq((expected_key,), keys cache1, "delayed poller initialRun matches only literal a+b.csv");
+
+        # Live efsw event with trailing slash coalesces onto the exact same cache key
+        p.event(<FsEventInfo>{"id": 1, "dir": dir + DirSep, "name": "a+b.csv", "action": FsEvents::ADD});
+        hash<string, hash<FsEventInfo>> cache2 = p.getCache();
+        assertEq((expected_key,), keys cache2, "delayed poller coalesces trailing-slash event onto same cache key");
+    }
+
+    testLiveRecursiveEvents() {
+        string dir = tmpDir.path + "/live_rec";
+        mkdir(dir);
+        mkdir(dir + "/sub");
+        mkdir(dir + "/other");
+
+        # include_paths matches all sub/*.csv, so skip+1.csv passes both mask and include_paths
+        # and is rejected specifically by exclude_paths (while skip1.csv is NOT excluded because + is literal)
+        RecordingPoller p(dir, <AbstractFsEventPollerOptionInfo>{
+            "actions": (FsEvents::ADD,),
+            "mask": "*.csv",
+            "include_paths": ("*/sub/*.csv",),
+            "exclude_paths": ("*/sub/skip+1.csv",),
+            "recursive": True,
+            "disable_initial_run": True,
+        });
+        on_exit delete p;
+
+        # Allow inotify watcher thread to initialize
+        usleep(100ms);
+
+        createEmptyFile(dir + "/sub/a+b(1).csv");
+        createEmptyFile(dir + "/sub/skip+1.csv");
+        createEmptyFile(dir + "/sub/skip1.csv");
+        createEmptyFile(dir + "/sub/ok.csv.done");
+        createEmptyFile(dir + "/other/ok.csv");
+
+        # Wait up to 5s for expected events
+        date deadline = now_us() + 5s;
+        while (now_us() < deadline) {
+            list<string> cur = p.names();
+            if (inlist("a+b(1).csv", cur) && inlist("skip1.csv", cur)) {
+                break;
+            }
+            usleep(50ms);
+        }
+        # Brief settle to catch any unwanted event if one fired
+        usleep(150ms);
+
+        list<string> got = p.names();
+        assertTrue(inlist("a+b(1).csv", got), "live recursive: sub/a+b(1).csv matched");
+        assertTrue(inlist("skip1.csv", got), "live recursive: sub/skip1.csv kept (literal + in exclude_paths)");
+        assertFalse(inlist("skip+1.csv", got), "live recursive: sub/skip+1.csv rejected by exclude_paths");
+        assertFalse(inlist("ok.csv.done", got), "live recursive: sub/ok.csv.done rejected by mask");
+        assertEq(0, (select p.getEvents(), $1.dir =~ /\/other\/?$/).size(), "live recursive: other/ok.csv rejected");
+    }
+}

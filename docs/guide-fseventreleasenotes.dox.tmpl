@@ -5,6 +5,11 @@
     @tableofcontents
 
     @section fsevent_2_0 fsevent Module Version 2.0.0
+    - <b>Behavior change (from Qore 2.x / fsevent 1.x)</b>: \c FsEventPoller (v0.3.0) glob masks (\c mask,
+      \c include_paths, \c exclude_paths) now use \c Util::filename_glob_to_regex() (requiring \c Util >= 3.2) for
+      whole-name and whole-path matching with full regex-punctuation escaping, shell bracket classes, and exact
+      end-of-string anchoring; explicit \c regex_mask and \c reopts retain their existing semantics
+      (<a href="https://github.com/qoretechnologies/qore/issues/9354">qore issue 9354</a>)
     - <b>Security</b>: the event() callback of a watcher now runs under the sandbox of the code that created the
       watcher; previously it ran on the watcher's own thread with no sandbox, so a watcher created on behalf of
       sandboxed code could do more in its callback than that code could
