@@ -23,10 +23,10 @@
 */
 
 # make sure we have the required qore version
-%requires qore >= 0.9.4
+%requires qore >= 3.0
 
 module FsEventPoller {
-    version = "0.2.0";
+    version = "0.3.0";
     desc = "fsevent-based Filesystem polling solution";
     author = "Petr Vanek <petr@yarpen.cz>";
     url = "http://qore.org";
@@ -34,6 +34,7 @@ module FsEventPoller {
 }
 
 %requires(reexport) fsevent
+%requires Util >= 3.2
 
 %modern
 
@@ -98,6 +99,21 @@ stop.waitForZero();
 
 /** @page fseventpollerreleasenotes FsEventPoller Release Notes
 
+    @section fseventpoller_v030 FsEventPoller v0.3.0
+    - glob masks (\c mask, \c include_paths, \c exclude_paths) now use \c Util::filename_glob_to_regex()
+      (requiring \c Util >= 3.2) for whole-name and whole-path matching with full escaping of regex punctuation
+      (such as <tt>+</tt>, parentheses, <tt>|</tt>, <tt>$</tt>, <tt>^</tt>, braces, and backslashes), shell bracket
+      classes (<tt>[!...]</tt> negation, POSIX classes, literal unmatched <tt>[</tt>), and exact end-of-string
+      anchoring (rejecting trailing newlines and unanchored <tt>|</tt> alternations); this changes Qore 2.x / v0.2.0
+      behavior where only <tt>.</tt> was escaped and regex metacharacters in glob masks were interpreted as regex
+      syntax; explicit \c regex_mask and \c reopts keep their existing semantics (including \c reopts in
+      \c initialRun())
+      (<a href="https://github.com/qoretechnologies/qore/issues/9354">qore issue 9354</a>)
+    - normalized trailing directory separators when forming full paths in \c isAllowed(),
+      \c createExtendedEvent(), and \c AbstractDelayedFsEventPoller::event() so live \c efsw events match
+      nested path globs and coalesce with initial directory scans consistently
+      (<a href="https://github.com/qoretechnologies/qore/issues/9354">qore issue 9354</a>)
+
     @section fseventpoller_v020 FsEventPoller v0.2.0
     - Added pause/resume capability to AbstractDelayedFsEventPoller
     - Added path filtering options (include_paths, exclude_paths)
@@ -115,7 +131,7 @@ stop.waitForZero();
 #! main module namespace
 public namespace FsEventPoller {
 #! this implementation version
-public const version = "0.2.0";
+public const version = "0.3.0";
 
 #! Extended event info with file metadata
 /**
@@ -292,14 +308,7 @@ public class AbstractFsEventPoller inherits FsEvents::AbstractFsWatcher {
         @param mask a string with file name mask
      */
     private setMask(string mask) {
-        m_regexMask = mask;
-        # replace . -> \.
-        m_regexMask =~ s/\./\\./g;
-        # replace ? -> .
-        m_regexMask =~ s/\?/./g;
-        # replace * -> .*
-        m_regexMask =~ s/\*/.*/g;                   #//;# this comment is only needed for emacs' broken qore-mode :(
-        m_regexMask = sprintf("^%s$", m_regexMask); #"; # this comment is only needed for emacs' broken qore-mode :(
+        m_regexMask = Util::filename_glob_to_regex(mask);
     }
 
     #! calls the \c "log_info" @ref closure "closure" or @ref call_reference "call reference" with important information
@@ -337,7 +346,7 @@ public class AbstractFsEventPoller inherits FsEvents::AbstractFsWatcher {
         }
 
         # Check path filters
-        string fullpath = event.dir + DirSep + event.name;
+        string fullpath = joinPath(event.dir, event.name);
         if (!isPathAllowed(fullpath)) {
             return False;
         }
@@ -373,19 +382,28 @@ public class AbstractFsEventPoller inherits FsEvents::AbstractFsWatcher {
         return True;
     }
 
-    #! Simple glob pattern matching (supports * and ?)
+    #! Joins a directory path and file name without duplicating trailing separators
+    private static string joinPath(string dir, string name) {
+        if (!dir.val()) {
+            return name;
+        }
+        while (dir.length() > 1 && (dir.endsWith(DirSep) || dir.endsWith("/"))) {
+            dir = dir.substr(0, -1);
+        }
+        if (dir == DirSep || dir == "/") {
+            return dir + name;
+        }
+        return dir + DirSep + name;
+    }
+
+    #! Glob pattern matching using Util::filename_glob_to_regex()
     private bool matchGlobPattern(string path, string pattern) {
-        # Convert glob to regex
-        string regex = pattern;
-        regex =~ s/\./\\./g;
-        regex =~ s/\?/./g;
-        regex =~ s/\*/.*/g;
-        return path.regex("^" + regex + "$");
+        return path.regex(Util::filename_glob_to_regex(pattern));
     }
 
     #! Create extended event info with file metadata
     hash<FsEventInfoEx> createExtendedEvent(hash<FsEventInfo> event) {
-        string fullpath = event.dir + DirSep + event.name;
+        string fullpath = joinPath(event.dir, event.name);
         *hash<StatInfo> st = hstat(fullpath);
 
         return <FsEventInfoEx>{
@@ -418,7 +436,7 @@ public class AbstractFsEventPoller inherits FsEvents::AbstractFsWatcher {
             throw "FILEPOLLER-ERROR", sprintf("Directory %y does not exist", path);
 
         logDebug("initialRun() called for path: %y, regex: %y", path, m_regexMask);
-        ListIterator it(d.list(m_regexMask));
+        ListIterator it(d.list(m_regexMask, m_reopts));
         while (it.next()) {
             event(<FsEventInfo>{
                 "id": 0,
@@ -602,7 +620,7 @@ public class AbstractDelayedFsEventPoller inherits AbstractFsEventPoller {
         if (!isAllowed(event))
             return;
 
-        string fullpath = event.dir + DirSep + event.name;
+        string fullpath = joinPath(event.dir, event.name);
         logDebug("File event queued: %y", event);
 
         AutoLock al(m_mutex);
